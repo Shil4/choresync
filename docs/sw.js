@@ -1,7 +1,7 @@
 // ChoreSync service worker: offline app shell + web push handling.
-const CACHE = "choresync-v14";
+const CACHE = "choresync-v16";
 const SHELL = [
-  "./", "./index.html", "./styles.css", "./app.js", "./config.js",
+  "./", "./index.html", "./styles.css", "./app.js", "./config.js", "./vendor/supabase.js",
   "./manifest.webmanifest", "./icon-192.png", "./icon-512.png",
 ];
 

@@ -1,5 +1,6 @@
 // ChoreSync — front-end (gamified)
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+// supabase-js v2.120.0 is bundled in vendor/supabase.js (global `supabase`), so the app no longer depends on a CDN.
+const { createClient } = window.supabase;
 
 const CFG = window.CHORE_CONFIG || {};
 const configured =
@@ -325,6 +326,7 @@ async function toggleDone(bId, idx) {
 async function toggleCarry(key) {
   if (!isCurrentWeek()) return;
   const wi = weekIndexOf(state.viewMonday), wk = weekKey(), had = !!state.weekState.done[key];
+  if (had && todayStr() > carryDeadlineKey(wi)) return;   // locked in once the deadline has passed
   const item = carryPure(wi, myIndex(), state.byIdx).find((c) => c.key === key);
   if (!had && (!item || carryState(wi, item) !== "open")) { await loadStats(); render(); return; } // locked or expired
   const done = { ...state.weekState.done };
@@ -360,7 +362,7 @@ async function saveSettings(f) {
   const patch = {
     name: f.name.value.trim() || "Our House",
     timezone: tz,
-    anchor_monday: f.anchor.value,
+    anchor_monday: ymd(mondayOf(new Date((f.anchor.value || state.household.anchor_monday) + "T00:00:00"))),   // always a Monday
     reminder_day: +f.rday.value, reminder_time: f.rtime.value,
     bins_out_day: +f.boday.value, bins_out_time: f.botime.value,
     bins_in_day: +f.biday.value, bins_in_time: f.bitime.value,
