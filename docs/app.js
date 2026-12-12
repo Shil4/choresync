@@ -519,32 +519,33 @@ function renderMissedDetail(p) {
 }
 
 // --- Clearance calendar ------------------------------------------------------
-// A chore is "on time" if ticked (either directly, or via the carry-up
-// checkbox) by its own week's Thursday, "late" if ticked after that but
-// before the grace week ends, and "not cleared" once the grace week is over
-// without it ever being ticked. This mirrors loadStats()'s missed-week rule
-// exactly, so the calendar and the leaderboard never disagree.
+// Mirrors how the app already scores chores, so the calendar and leaderboard
+// never disagree: ticked at any point during the chore's OWN week = cleared
+// (green, full XP); ticked via the carry-over checkbox the following week =
+// cleared late (yellow, half XP); never ticked by the end of that following
+// (grace) week, or locked out early because this week's holder already redid
+// it = not cleared (red). There is no weekday cutoff inside the own week.
 // A legacy tick (recorded before dates were tracked, so it's a plain `true`
 // rather than a date string) can't be placed on a specific day - we only know
-// IT happened, not WHEN - so it's never guessed into "on time" or "late".
+// IT happened, not WHEN - so it's pinned to the start of the week it belongs to.
 function weekBounds(monday) {
-  const thu = new Date(monday); thu.setDate(thu.getDate() + 3);
   const graceEnd = new Date(monday); graceEnd.setDate(graceEnd.getDate() + 13); // end of the following week
-  return { thuKey: ymd(thu), graceKey: ymd(graceEnd) };
+  const graceStart = new Date(monday); graceStart.setDate(graceStart.getDate() + 7);
+  return { mondayKey: ymd(monday), graceStartKey: ymd(graceStart), graceKey: ymd(graceEnd) };
 }
 // Resolves one bundle item's real status, checking both where it could have
 // been ticked: directly in its own week, or via the carry-up checkbox the
 // following week (a separate "co:" key in the NEXT week's done map).
 function resolveItem(wi, p, bundleId, idx, choreName) {
-  const monday = mondayFromIndex(wi), { thuKey, graceKey } = weekBounds(monday);
+  const monday = mondayFromIndex(wi), { mondayKey, graceStartKey, graceKey } = weekBounds(monday);
   const ownVal = (state.byIdx[wi] || {})[`${bundleId}:${idx}`];
   if (ownVal !== undefined) {
-    if (ownVal === true) return { status: "legacy", pinDate: thuKey };
-    return { status: ownVal <= thuKey ? "good" : "warn", date: ownVal };
+    if (ownVal === true) return { status: "legacy", pinDate: mondayKey };
+    return { status: "good", date: ownVal }; // ticked during its own week, any day
   }
   const carryVal = (state.byIdx[wi + 1] || {})[`co:${bundleId}:${idx}`];
   if (carryVal !== undefined) {
-    if (carryVal === true) return { status: "legacy", pinDate: thuKey };
+    if (carryVal === true) return { status: "legacy", pinDate: graceStartKey };
     return { status: "warn", date: carryVal }; // a carry-up tick is always late by definition
   }
   // Never ticked either way - but if this week's holder already redid the same
@@ -554,8 +555,7 @@ function resolveItem(wi, p, bundleId, idx, choreName) {
   if (lockVal !== undefined) return { status: "crit", date: lockVal === true ? graceKey : lockVal };
   const today = todayStr();
   if (today > graceKey) return { status: "crit", date: graceKey };
-  if (today > thuKey) return { status: "pendingLate" };
-  return { status: "pending" };
+  return { status: "pending" }; // still open, nothing to plot yet
 }
 // Builds { dateStr: { personName: [{status,count}] } } for every day in
 // [fromKey, toKey], scanning a slightly wider week window so a late tick
@@ -601,7 +601,7 @@ function renderCalendar() {
   const fromKey = ymd(days[0]), toKey = ymd(days[41]), todayKey = todayStr();
   const events = buildCalEvents(fromKey, toKey);
   const active = (m) => !state.calOff.includes(m);
-  const DOWLABELS = [["Mon", ""], ["Tue", ""], ["Wed", ""], ["Thu", "due"], ["Fri", ""], ["Sat", ""], ["Sun", "grace ends"]];
+  const DOWLABELS = [["Mon", ""], ["Tue", ""], ["Wed", ""], ["Thu", ""], ["Fri", ""], ["Sat", ""], ["Sun", "grace ends"]];
 
   const dow = DOWLABELS.map(([d, tag]) => `<div class="dow ${tag === "due" ? "due" : tag ? "grace" : ""}">${d}${tag ? `<span class="mk">${tag}</span>` : ""}</div>`).join("");
   const cells = days.map((d) => {
@@ -620,9 +620,9 @@ function renderCalendar() {
 
   view.innerHTML = `<div class="section-title">Clearance calendar</div>
     <div class="panel-note">
-      Green = cleared by Thursday. Yellow = cleared later but before the grace week ends. Red = still not cleared once
-      the grace week is over — exactly what counts as a missed week on the leaderboard. A dashed marker means it was
-      cleared before dates were tracked here, so the exact day isn't known.
+      Green = cleared during its own week. Yellow = cleared late, in the carry-over week after. Red = not cleared:
+      either the carry-over week ended, or this week's holder already did it, which closes the window early. A dashed
+      marker means it was cleared before dates were tracked here, so the exact day isn't known.
     </div>
     <div class="caltoolbar">
       <div class="calnav"><button id="calPrev">‹</button><div class="calmonth">${view0.toLocaleDateString(undefined, { month: "long", year: "numeric" })}</div><button id="calNext">›</button></div>
