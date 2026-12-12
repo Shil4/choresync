@@ -139,6 +139,12 @@ input[type=text],input[type=time],input[type=date],select.inp{
 /* --- Carry-over ----------------------------------------------------------- */
 .card.carry{border:2px solid #fca5a5;background:linear-gradient(180deg,#fff7f7,#fff)}
 .card.carry.ok{border-color:#86efac;background:linear-gradient(180deg,#f2fdf5,#fff)}
+.card.carry.shut{border-color:#fca5a5;background:linear-gradient(180deg,#fff1f1,#fff)}
+.task.locked{display:flex;align-items:center;gap:12px;padding:11px 8px;opacity:.85}
+.task.locked .box{width:24px;height:24px;border-radius:8px;border:2px solid #fecaca;background:#fee2e2;color:#b91c1c;display:grid;place-items:center;flex:0 0 auto;font-size:13px;font-weight:800}
+.task.locked .t{flex:1;font-weight:600;color:#b91c1c;text-decoration:line-through}
+.task.locked .lockednote{font-size:11.5px;font-weight:600;color:var(--muted);text-decoration:none;margin-top:2px}
+.task.locked .xp{font-size:12px;font-weight:800;color:var(--muted);background:#f1f5f9;padding:3px 8px;border-radius:999px}
 .carryhead{display:flex;align-items:flex-start;gap:11px}
 .carryhead .ci{font-size:22px;line-height:1.1}
 .carryhead .ct{font-weight:800}

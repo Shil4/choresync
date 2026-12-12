@@ -124,7 +124,24 @@ function carryPure(wi, p, byIdx) {
   b.items.forEach((it, i) => { if (!prev[`${b.id}:${i}`]) out.push({ n: it.n, m: it.m, key: `co:${b.id}:${i}` }); });
   return out;
 }
-const carryOpen = (wi, p) => viewIsFuture() ? [] : carryPure(wi, p, state.byIdx).filter((c) => !(state.byIdx[wi] || {})[c.key]);
+// A carry-over chore is matched to this week's bundles by NAME (same convention
+// as the notes below). If whoever holds that zone THIS week has already done
+// it, the original person's grace window closes right then - the physical
+// chore only needs doing once, so there's nothing left for them to clear, and
+// no more chance to tick it late. Leaving it untouched means loadStats()'s
+// existing missed-week check will correctly catch it once the grace week ends.
+function matchingCurrentDoneInfo(wi, choreName) {
+  const done = state.byIdx[wi] || {};
+  for (const b of bundlesForIndex(wi)) {
+    const i = b.items.findIndex((x) => x.n === choreName);
+    if (i !== -1 && done[`${b.id}:${i}`] !== undefined) return done[`${b.id}:${i}`]; // a date string, or legacy `true`
+  }
+  return undefined;
+}
+const matchingCurrentDone = (wi, choreName) => matchingCurrentDoneInfo(wi, choreName) !== undefined;
+const carryOpen = (wi, p) => viewIsFuture() ? [] : carryPure(wi, p, state.byIdx)
+  .filter((c) => !(state.byIdx[wi] || {})[c.key])
+  .filter((c) => !matchingCurrentDone(wi, c.n));
 // Match by chore NAME, because bundles were restructured and most chores moved.
 function holderNotes(wi) {
   if (viewIsFuture()) return {};
@@ -203,7 +220,8 @@ async function loadStats() {
     }
     return res;
   });
-  const atRisk = members.map((_, p) => carryPure(cur, p, byIdx).filter((c) => !(byIdx[cur] || {})[c.key]).length);
+  const atRisk = members.map((_, p) => carryPure(cur, p, byIdx)
+    .filter((c) => !(byIdx[cur] || {})[c.key] && !matchingCurrentDone(cur, c.n)).length);
   state.stats = { xp, weeks, streak, level: xp.map((v) => Math.floor(v / 100) + 1), missed, atRisk };
 }
 function subscribeRealtime() {
@@ -230,6 +248,11 @@ async function toggleDone(bId, idx) {
 async function toggleCarry(key) {
   if (!isCurrentWeek()) return;
   const done = { ...state.weekState.done };
+  if (!done[key]) {
+    const wi = weekIndexOf(state.viewMonday);
+    const item = carryPure(wi, myIndex(), state.byIdx).find((c) => c.key === key);
+    if (item && matchingCurrentDone(wi, item.n)) return; // locked - this week's holder already did it
+  }
   if (done[key]) delete done[key]; else done[key] = todayStr();
   state.weekState = { ...state.weekState, done };
   render();
@@ -328,20 +351,35 @@ async function shiftWeek(d) { const x = new Date(state.viewMonday); x.setDate(x.
 function carryCard(wi) {
   if (viewIsFuture()) return "";
   const p = myIndex();
-  const all = carryPure(wi, p, state.byIdx);
-  if (!all.length) return "";
-  const open = all.filter((c) => !state.weekState.done[c.key]);
-  const rows = all.map((c) => {
+  const all = carryPure(wi, p, state.byIdx).map((c) => {
     const on = !!state.weekState.done[c.key];
-    return `<div class="task ${on ? "done" : ""}" data-co="${esc(c.key)}">
-      <div class="box">${on ? "✓" : ""}</div><div class="t">${esc(c.n)}</div>
+    return { ...c, on, locked: !on && matchingCurrentDone(wi, c.n) };
+  });
+  if (!all.length) return "";
+  const open = all.filter((c) => !c.on && !c.locked);
+  const lockedN = all.filter((c) => c.locked).length;
+  const rows = all.map((c) => {
+    if (c.locked) {
+      return `<div class="task locked">
+        <div class="box">✕</div><div class="t">${esc(c.n)}<div class="lockednote">Missed — this week's holder already redid it</div></div>
+        <div class="xp">0</div></div>`;
+    }
+    return `<div class="task ${c.on ? "done" : ""}" data-co="${esc(c.key)}">
+      <div class="box">${c.on ? "✓" : ""}</div><div class="t">${esc(c.n)}</div>
       <div class="xp">+${Math.floor(c.m / 2)}</div></div>`;
   }).join("");
-  const cleared = open.length === 0;
-  return `<div class="card carry ${cleared ? "ok" : ""}">
-    <div class="carryhead"><span class="ci">${cleared ? "✅" : "⚠️"}</span>
-      <div><div class="ct">${cleared ? "Carry-over cleared" : `Carried over from last week · ${open.length} left`}</div>
-      <div class="cw">${cleared ? "Nothing goes on your record." : `Clear by ${DAYS[catchupDay()]} · half XP`}</div></div></div>
+  const cleared = open.length === 0 && lockedN === 0;
+  const allSettled = open.length === 0;
+  const headline = cleared ? "Carry-over cleared"
+    : !open.length ? `Carry-over closed · ${lockedN} missed`
+    : `Carried over from last week · ${open.length} left${lockedN ? ` · ${lockedN} missed` : ""}`;
+  const sub = cleared ? "Nothing goes on your record."
+    : !open.length ? "Those are locked in as missed now - the window to clear them has closed."
+    : `Clear by ${DAYS[catchupDay()]} · half XP`;
+  return `<div class="card carry ${cleared ? "ok" : allSettled ? "shut" : ""}">
+    <div class="carryhead"><span class="ci">${cleared ? "✅" : allSettled ? "✕" : "⚠️"}</span>
+      <div><div class="ct">${headline}</div>
+      <div class="cw">${sub}</div></div></div>
     <div class="tasks">${rows}</div></div>`;
 }
 function noteLines(notes, i) {
@@ -497,7 +535,7 @@ function weekBounds(monday) {
 // Resolves one bundle item's real status, checking both where it could have
 // been ticked: directly in its own week, or via the carry-up checkbox the
 // following week (a separate "co:" key in the NEXT week's done map).
-function resolveItem(wi, p, bundleId, idx) {
+function resolveItem(wi, p, bundleId, idx, choreName) {
   const monday = mondayFromIndex(wi), { thuKey, graceKey } = weekBounds(monday);
   const ownVal = (state.byIdx[wi] || {})[`${bundleId}:${idx}`];
   if (ownVal !== undefined) {
@@ -509,6 +547,11 @@ function resolveItem(wi, p, bundleId, idx) {
     if (carryVal === true) return { status: "legacy", pinDate: thuKey };
     return { status: "warn", date: carryVal }; // a carry-up tick is always late by definition
   }
+  // Never ticked either way - but if this week's holder already redid the same
+  // -named chore, the grace window closed the moment THEY finished, not at the
+  // end of the week. Show it as missed right on that day, not at grace-end.
+  const lockVal = matchingCurrentDoneInfo(wi + 1, choreName);
+  if (lockVal !== undefined) return { status: "crit", date: lockVal === true ? graceKey : lockVal };
   const today = todayStr();
   if (today > graceKey) return { status: "crit", date: graceKey };
   if (today > thuKey) return { status: "pendingLate" };
@@ -534,7 +577,7 @@ function buildCalEvents(fromKey, toKey) {
       if (offDutyIdx(p, wi)) return; // away week -> excused, nothing to plot
       const b = B[mod(p + wi, 3)];
       b.items.forEach((it, i) => {
-        const r = resolveItem(wi, p, b.id, i);
+        const r = resolveItem(wi, p, b.id, i, it.n);
         if (r.status === "good" || r.status === "warn" || r.status === "crit") add(r.date, name, r.status);
         else if (r.status === "legacy") add(r.pinDate, name, "legacy");
       });
