@@ -57,6 +57,9 @@ const NEW_BUNDLES = [
 const bundlesFor = (monday) => (ymd(monday) >= SWITCH_FROM ? NEW_BUNDLES : OLD_BUNDLES);
 const bundleColor = { A: "var(--A)", B: "var(--B)", C: "var(--C)" };
 const PCOL = ["#6366f1", "#f43f5e", "#10b981"];
+// Calendar dot LETTER colours, one per person. Deliberately not green, yellow or red,
+// which are reserved for cleared / late / missed.
+const FONTCOL = ["#ffffff", "#111827", "#1e3a8a"];
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MISS_WINDOW = 8;   // rolling window for the missed-week tally
 const mod = (n, m) => (((n % m) + m) % m);
@@ -93,7 +96,10 @@ const state = {
   me: localStorage.getItem("choresync_me") || "",
   stats: null, byIdx: {}, detail: null,
   calMonth: null, calOff: null, showPastAway: false,
+  rowWeeks: new Set(),   // week indexes that actually have a saved row (a never-used week isn't a miss)
+  pending: 0, saveFailed: false,
 };
+let writeQueue = Promise.resolve();
 const indexOfMember = (name) => Math.max(0, (state.household?.members || []).indexOf(name));
 const weekKey = () => ymd(state.viewMonday);
 const isCurrentWeek = () => ymd(state.viewMonday) === ymd(mondayOf(new Date()));
@@ -105,7 +111,10 @@ function offDutyName(name, monday) {
   // not just if the chore day (Thursday) itself falls in the away range.
   const ranges = (state.household?.away || {})[name] || [];
   const start = ymd(monday), end = weekEndKey(monday);
-  return ranges.some((r) => r.from <= end && r.to >= start);
+  // A trip added after the fact only excuses weeks that start AFTER the day it was
+  // added, so nobody can book themselves out of a week that's already under way.
+  // Older trips have no `added` stamp and are grandfathered.
+  return ranges.some((r) => r.from <= end && r.to >= start && (!r.added || start > r.added));
 }
 const offDutyIdx = (p, wi) => offDutyName((state.household?.members || [])[p], mondayFromIndex(wi));
 const viewIsFuture = () => ymd(state.viewMonday) > ymd(mondayOf(new Date()));
@@ -116,6 +125,16 @@ const viewIsFuture = () => ymd(state.viewMonday) > ymd(mondayOf(new Date()));
 // Stored under a "co:" key namespace so they never collide with the current
 // holder's identical chore in the same week.
 const catchupDay = () => state.household?.catchup_day ?? 3;
+// Last day (inclusive) a carried-over chore can still be cleared: the catch-up
+// weekday of the grace week (the week after the chore's own week). After that
+// it is a missed chore, full stop.
+function carryDeadlineKey(graceWi) {
+  const d = new Date(mondayFromIndex(graceWi)); d.setDate(d.getDate() + mod(catchupDay() + 6, 7));
+  return ymd(d);
+}
+// The done-map for a week. For the week on screen this is the live local copy,
+// so a tick shows up instantly instead of after the next server round trip.
+const doneFor = (wi) => (wi === weekIndexOf(state.viewMonday) ? state.weekState.done : (state.byIdx[wi] || {}));
 function carryPure(wi, p, byIdx) {
   const prev = byIdx[wi - 1]; if (!prev) return [];
   if (offDutyIdx(p, wi - 1)) return [];   // away last week -> excused, nothing carries
@@ -131,7 +150,7 @@ function carryPure(wi, p, byIdx) {
 // no more chance to tick it late. Leaving it untouched means loadStats()'s
 // existing missed-week check will correctly catch it once the grace week ends.
 function matchingCurrentDoneInfo(wi, choreName) {
-  const done = state.byIdx[wi] || {};
+  const done = doneFor(wi);
   for (const b of bundlesForIndex(wi)) {
     const i = b.items.findIndex((x) => x.n === choreName);
     if (i !== -1 && done[`${b.id}:${i}`] !== undefined) return done[`${b.id}:${i}`]; // a date string, or legacy `true`
@@ -139,9 +158,20 @@ function matchingCurrentDoneInfo(wi, choreName) {
   return undefined;
 }
 const matchingCurrentDone = (wi, choreName) => matchingCurrentDoneInfo(wi, choreName) !== undefined;
+// Where one carried-over chore stands, wi = the grace week it is being cleared in:
+//   done    - ticked in time
+//   locked  - this week's holder already did it, so the window closed right then
+//   expired - the catch-up day passed without it being ticked
+//   open    - still clearable
+// locked and expired both count as MISSED.
+function carryState(wi, c) {
+  if (doneFor(wi)[c.key]) return "done";
+  if (matchingCurrentDone(wi, c.n)) return "locked";
+  if (todayStr() > carryDeadlineKey(wi)) return "expired";
+  return "open";
+}
 const carryOpen = (wi, p) => viewIsFuture() ? [] : carryPure(wi, p, state.byIdx)
-  .filter((c) => !(state.byIdx[wi] || {})[c.key])
-  .filter((c) => !matchingCurrentDone(wi, c.n));
+  .filter((c) => carryState(wi, c) === "open");
 // Match by chore NAME, because bundles were restructured and most chores moved.
 function holderNotes(wi) {
   if (viewIsFuture()) return {};
@@ -171,18 +201,45 @@ async function loadWeek() {
     ? { done: data.done || {}, bins_out: data.bins_out || [], bins_in: data.bins_in || [] }
     : { done: {}, bins_out: [], bins_in: [] };
 }
-async function persistWeek() {
-  await sb.from("week_state").upsert(
-    { household_id: HID, week_key: weekKey(), ...state.weekState, updated_at: new Date().toISOString() },
-    { onConflict: "household_id,week_key" });
+// Every write is serialized and merged onto the freshest DB row, so two quick
+// taps (or a tap racing a realtime update) can never overwrite each other.
+function queueWeekWrite(wkey, mutate) {
+  state.pending++;
+  writeQueue = writeQueue.then(async () => {
+    try {
+      const { data: row, error: readErr } = await sb.from("week_state").select("*")
+        .eq("household_id", HID).eq("week_key", wkey).maybeSingle();
+      if (readErr) throw readErr;
+      const cur = { done: row?.done || {}, bins_out: row?.bins_out || [], bins_in: row?.bins_in || [] };
+      const next = mutate(cur);
+      const { error } = await sb.from("week_state").upsert(
+        { household_id: HID, week_key: wkey, ...next, updated_at: new Date().toISOString() },
+        { onConflict: "household_id,week_key" });
+      if (error) throw error;
+      if (state.pending === 1 && wkey === weekKey()) state.weekState = next;
+    } catch (e) { console.error("save failed", e); state.saveFailed = true; }
+    finally { state.pending--; }
+  });
+  return writeQueue;
+}
+async function afterWrite() {
+  if (!state.pending && state.saveFailed) {
+    state.saveFailed = false;
+    await loadWeek();
+    alert("That change didn't save. Check your connection and try again.");
+  }
+  if (!state.pending) { await loadStats(); render(); }
 }
 async function loadStats() {
   const members = state.household?.members || [];
   const { data } = await sb.from("week_state").select("week_key,done").eq("household_id", HID);
-  const byIdx = {};
-  for (const r of data || []) byIdx[weekIndexOf(mondayOf(new Date(r.week_key + "T00:00:00")))] = r.done || {};
+  const byIdx = {}, rowWeeks = new Set();
+  for (const r of data || []) {
+    const wi = weekIndexOf(mondayOf(new Date(r.week_key + "T00:00:00")));
+    byIdx[wi] = r.done || {}; rowWeeks.add(wi);
+  }
   byIdx[weekIndexOf(state.viewMonday)] = state.weekState.done;   // live overlay
-  state.byIdx = byIdx;
+  state.byIdx = byIdx; state.rowWeeks = rowWeeks;
 
   const xp = members.map(() => 0), weeks = members.map(() => 0), streak = members.map(() => 0);
   for (const [k, done] of Object.entries(byIdx)) {
@@ -207,29 +264,43 @@ async function loadStats() {
     streak[p] = s;
   });
 
-  // A week counts as missed only once its grace week has also ended.
+  // A chore is missed once it wasn't done in its own week AND its carry-over is
+  // locked (this week's holder already did it) or expired (catch-up day passed).
   const missed = members.map((_, p) => {
     const res = [];
-    for (let wi = cur - MISS_WINDOW; wi <= cur - 2; wi++) {
-      const src = byIdx[wi]; if (!src) continue;              // week never used -> not a miss
+    for (let wi = cur - MISS_WINDOW; wi <= cur - 1; wi++) {
+      if (!rowWeeks.has(wi)) continue;                       // week never used -> not a miss
       if (offDutyIdx(p, wi)) continue;                       // away -> excused, not missed
-      const grace = byIdx[wi + 1] || {};
+      const src = byIdx[wi];
       const b = bundlesForIndex(wi)[mod(p + wi, 3)], un = [];
-      b.items.forEach((it, i) => { if (!src[`${b.id}:${i}`] && !grace[`co:${b.id}:${i}`]) un.push(it.n); });
+      b.items.forEach((it, i) => {
+        if (src[`${b.id}:${i}`]) return;
+        const st = carryState(wi + 1, { key: `co:${b.id}:${i}`, n: it.n });
+        if (st === "locked" || st === "expired") un.push(it.n);
+      });
       if (un.length) res.push({ weekKey: ymd(mondayFromIndex(wi)), chores: un });
     }
     return res;
   });
-  const atRisk = members.map((_, p) => carryPure(cur, p, byIdx)
-    .filter((c) => !(byIdx[cur] || {})[c.key] && !matchingCurrentDone(cur, c.n)).length);
+  const atRisk = members.map((_, p) => carryPure(cur, p, byIdx).filter((c) => carryState(cur, c) === "open").length);
   state.stats = { xp, weeks, streak, level: xp.map((v) => Math.floor(v / 100) + 1), missed, atRisk };
 }
+// Coming back to the app after Monday has rolled over: jump to the new week.
+let lastMonday = ymd(mondayOf(new Date()));
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState !== "visible" || !state.household) return;
+  const nowM = ymd(mondayOf(new Date()));
+  if (nowM === lastMonday) return;
+  if (ymd(state.viewMonday) === lastMonday) state.viewMonday = mondayOf(new Date());
+  lastMonday = nowM;
+  await loadWeek(); await loadStats(); render();
+});
 function subscribeRealtime() {
   sb.channel("choresync")
     .on("postgres_changes", { event: "*", schema: "public", table: "household", filter: `id=eq.${HID}` },
       (p) => { state.household = p.new; render(); })
     .on("postgres_changes", { event: "*", schema: "public", table: "week_state", filter: `household_id=eq.${HID}` },
-      async (p) => { if (p.new?.week_key === weekKey()) { state.weekState = { done: p.new.done || {}, bins_out: p.new.bins_out || [], bins_in: p.new.bins_in || [] }; } await loadStats(); render(); })
+      async (p) => { if (state.pending) return; if (p.new?.week_key === weekKey()) { state.weekState = { done: p.new.done || {}, bins_out: p.new.bins_out || [], bins_in: p.new.bins_in || [] }; } await loadStats(); render(); })
     .subscribe();
 }
 
@@ -238,40 +309,57 @@ async function toggleDone(bId, idx) {
   if (!isCurrentWeek()) return;
   const key = `${bId}:${idx}`;
   const wasComplete = bundleComplete(state.weekState.done, myAssignment());
+  const wk = weekKey(), had = !!state.weekState.done[key];
   const done = { ...state.weekState.done };
-  if (done[key]) delete done[key]; else done[key] = todayStr();
+  if (had) delete done[key]; else done[key] = todayStr();
   state.weekState = { ...state.weekState, done };
   render();
   if (!wasComplete && bundleComplete(done, myAssignment())) burstConfetti();
-  await persistWeek(); await loadStats(); render();
+  await queueWeekWrite(wk, (c) => {
+    const d = { ...c.done };
+    if (had) delete d[key]; else d[key] = d[key] || todayStr();
+    return { ...c, done: d };
+  });
+  await afterWrite();
 }
 async function toggleCarry(key) {
   if (!isCurrentWeek()) return;
+  const wi = weekIndexOf(state.viewMonday), wk = weekKey(), had = !!state.weekState.done[key];
+  const item = carryPure(wi, myIndex(), state.byIdx).find((c) => c.key === key);
+  if (!had && (!item || carryState(wi, item) !== "open")) { await loadStats(); render(); return; } // locked or expired
   const done = { ...state.weekState.done };
-  if (!done[key]) {
-    const wi = weekIndexOf(state.viewMonday);
-    const item = carryPure(wi, myIndex(), state.byIdx).find((c) => c.key === key);
-    if (item && matchingCurrentDone(wi, item.n)) return; // locked - this week's holder already did it
-  }
-  if (done[key]) delete done[key]; else done[key] = todayStr();
+  if (had) delete done[key]; else done[key] = todayStr();
   state.weekState = { ...state.weekState, done };
   render();
-  if (!carryOpen(weekIndexOf(state.viewMonday), myIndex()).length) burstConfetti();
-  await persistWeek(); await loadStats(); render();
+  if (!had && !carryOpen(wi, myIndex()).length) burstConfetti();
+  await queueWeekWrite(wk, (c) => {
+    const d = { ...c.done };
+    if (had) delete d[key]; else d[key] = d[key] || todayStr();
+    return { ...c, done: d };
+  });
+  await afterWrite();
 }
 async function toggleVolunteer(kind, name) {
   if (!isCurrentWeek()) return;
+  const wk = weekKey(), has = (state.weekState[kind] || []).includes(name);
   const arr = [...(state.weekState[kind] || [])];
-  const i = arr.indexOf(name);
-  if (i >= 0) arr.splice(i, 1); else arr.push(name);
+  if (has) arr.splice(arr.indexOf(name), 1); else arr.push(name);
   state.weekState = { ...state.weekState, [kind]: arr };
-  render(); await persistWeek();
+  render();
+  await queueWeekWrite(wk, (c) => {
+    const a = (c[kind] || []).filter((x) => x !== name);
+    if (!has) a.push(name);
+    return { ...c, [kind]: a };
+  });
+  await afterWrite();
 }
 async function saveSettings(f) {
+  const tz = f.tz.value.trim() || "UTC";
+  try { new Intl.DateTimeFormat("en-GB", { timeZone: tz }); }
+  catch { alert(`"${tz}" isn't a valid timezone. Use a name like Europe/London.`); return; }
   const patch = {
     name: f.name.value.trim() || "Our House",
-    members: [f.m0.value.trim(), f.m1.value.trim(), f.m2.value.trim()],
-    timezone: f.tz.value.trim() || "UTC",
+    timezone: tz,
     anchor_monday: f.anchor.value,
     reminder_day: +f.rday.value, reminder_time: f.rtime.value,
     bins_out_day: +f.boday.value, bins_out_time: f.botime.value,
@@ -352,16 +440,17 @@ function carryCard(wi) {
   if (viewIsFuture()) return "";
   const p = myIndex();
   const all = carryPure(wi, p, state.byIdx).map((c) => {
-    const on = !!state.weekState.done[c.key];
-    return { ...c, on, locked: !on && matchingCurrentDone(wi, c.n) };
+    const st = carryState(wi, c);
+    return { ...c, on: st === "done", locked: st === "locked" || st === "expired", st };
   });
   if (!all.length) return "";
-  const open = all.filter((c) => !c.on && !c.locked);
+  const open = all.filter((c) => c.st === "open");
   const lockedN = all.filter((c) => c.locked).length;
   const rows = all.map((c) => {
     if (c.locked) {
+      const why = c.st === "locked" ? "this week's holder already redid it" : `the ${DAYS[catchupDay()]} deadline passed`;
       return `<div class="task locked">
-        <div class="box">✕</div><div class="t">${esc(c.n)}<div class="lockednote">Missed — this week's holder already redid it</div></div>
+        <div class="box">✕</div><div class="t">${esc(c.n)}<div class="lockednote">Missed — ${why}</div></div>
         <div class="xp">0</div></div>`;
     }
     return `<div class="task ${c.on ? "done" : ""}" data-co="${esc(c.key)}">
@@ -501,7 +590,7 @@ function renderRanks() {
     <div class="card" style="color:var(--muted);font-size:14px">
       Earn <b>XP</b> by ticking off chores — 1 minute = 1 XP, half for late catch-up.
       Finish your bundle to keep your 🔥 streak. Unfinished chores carry into next week;
-      leave them past the grace week and it's logged as a missed week (last ${MISS_WINDOW} weeks shown).</div>`;
+      clear them by ${DAYS[catchupDay()]} (and before this week's holder does them) or they're logged as missed (last ${MISS_WINDOW} weeks shown).</div>`;
   view.querySelectorAll(".flag.miss").forEach((f) => f.onclick = () => { state.detail = +f.dataset.p; render(); });
 }
 function renderMissedDetail(p) {
@@ -529,7 +618,7 @@ function renderMissedDetail(p) {
 // rather than a date string) can't be placed on a specific day - we only know
 // IT happened, not WHEN - so it's pinned to the start of the week it belongs to.
 function weekBounds(monday) {
-  const graceEnd = new Date(monday); graceEnd.setDate(graceEnd.getDate() + 13); // end of the following week
+  const graceEnd = new Date(monday); graceEnd.setDate(graceEnd.getDate() + 7 + mod(catchupDay() + 6, 7)); // catch-up deadline day
   const graceStart = new Date(monday); graceStart.setDate(graceStart.getDate() + 7);
   return { mondayKey: ymd(monday), graceStartKey: ymd(graceStart), graceKey: ymd(graceEnd) };
 }
@@ -552,7 +641,7 @@ function resolveItem(wi, p, bundleId, idx, choreName) {
   // -named chore, the grace window closed the moment THEY finished, not at the
   // end of the week. Show it as missed right on that day, not at grace-end.
   const lockVal = matchingCurrentDoneInfo(wi + 1, choreName);
-  if (lockVal !== undefined) return { status: "crit", date: lockVal === true ? graceKey : lockVal };
+  if (lockVal !== undefined) return { status: "crit", date: lockVal === true || lockVal > graceKey ? graceKey : lockVal };
   const today = todayStr();
   if (today > graceKey) return { status: "crit", date: graceKey };
   return { status: "pending" }; // still open, nothing to plot yet
@@ -574,6 +663,7 @@ function buildCalEvents(fromKey, toKey) {
   for (let wi = Math.max(0, wiStart); wi <= wiEnd; wi++) {
     const B = bundlesForIndex(wi);
     members.forEach((name, p) => {
+      if (!state.rowWeeks.has(wi)) return;   // week never used -> nothing to plot
       if (offDutyIdx(p, wi)) return; // away week -> excused, nothing to plot
       const b = B[mod(p + wi, 3)];
       b.items.forEach((it, i) => {
@@ -592,7 +682,7 @@ function awayPeopleOn(dateStr) {
 const CAL_LABEL = { good: "cleared", warn: "cleared late", crit: "not cleared", legacy: "cleared — day not recorded" };
 function renderCalendar() {
   const h = state.household, members = h.members || [];
-  if (!state.calMonth) state.calMonth = mondayOf(new Date());
+  if (!state.calMonth) state.calMonth = new Date();
   if (!state.calOff) state.calOff = members.filter((m) => m !== state.me); // default: just my own profile
   const view0 = new Date(state.calMonth.getFullYear(), state.calMonth.getMonth(), 1);
   const startOffset = (view0.getDay() + 6) % 7; // Monday-start grid
@@ -601,7 +691,7 @@ function renderCalendar() {
   const fromKey = ymd(days[0]), toKey = ymd(days[41]), todayKey = todayStr();
   const events = buildCalEvents(fromKey, toKey);
   const active = (m) => !state.calOff.includes(m);
-  const DOWLABELS = [["Mon", ""], ["Tue", ""], ["Wed", ""], ["Thu", ""], ["Fri", ""], ["Sat", ""], ["Sun", "grace ends"]];
+  const DOWLABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d, c) => [d, (c + 1) % 7 === catchupDay() ? "catch-up ends" : ""]);
 
   const dow = DOWLABELS.map(([d, tag]) => `<div class="dow ${tag === "due" ? "due" : tag ? "grace" : ""}">${d}${tag ? `<span class="mk">${tag}</span>` : ""}</div>`).join("");
   const cells = days.map((d) => {
@@ -609,7 +699,7 @@ function renderCalendar() {
     const away = awayPeopleOn(dateStr).filter(active);
     const dayEvents = events[dateStr] || {};
     const dots = members.filter(active).flatMap((m) => (dayEvents[m] || []).map((e) =>
-      `<span class="pdot ${e.status === "legacy" ? "legacy" : e.status}" title="${esc(m)} — ${CAL_LABEL[e.status]}${e.count > 1 ? ` (×${e.count})` : ""}">${e.status === "legacy" ? "~" + e.count : m[0]}</span>`
+      `<span class="pdot ${e.status === "legacy" ? "legacy" : e.status}" style="${e.status === "legacy" ? "" : `color:${FONTCOL[indexOfMember(m)] || "#fff"}`}" title="${esc(m)} — ${CAL_LABEL[e.status]}${e.count > 1 ? ` (×${e.count})` : ""}">${e.status === "legacy" ? "~" + e.count : m[0]}</span>`
     )).join("");
     return `<div class="cell ${out ? "out" : ""} ${isToday ? "today" : ""} ${away.length ? "away-day" : ""}">
       <span class="datenum">${d.getDate()}</span>
@@ -620,13 +710,13 @@ function renderCalendar() {
 
   view.innerHTML = `<div class="section-title">Clearance calendar</div>
     <div class="panel-note">
-      Green = cleared during its own week. Yellow = cleared late, in the carry-over week after. Red = not cleared:
-      either the carry-over week ended, or this week's holder already did it, which closes the window early. A dashed
+      Green = cleared during its own week. Yellow = cleared late, via carry-over by ${DAYS[catchupDay()]} of the week after. Red = not cleared:
+      either the ${DAYS[catchupDay()]} deadline passed, or this week's holder already did it, which closes the window early. A dashed
       marker means it was cleared before dates were tracked here, so the exact day isn't known.
     </div>
     <div class="caltoolbar">
       <div class="calnav"><button id="calPrev">‹</button><div class="calmonth">${view0.toLocaleDateString(undefined, { month: "long", year: "numeric" })}</div><button id="calNext">›</button></div>
-      <div class="people">${members.map((m) => `<button class="pchip ${active(m) ? "" : "off"}" data-m="${esc(m)}"><span class="d" style="background:${PCOL[indexOfMember(m)]}"></span>${esc(m)}</button>`).join("")}</div>
+      <div class="people">${members.map((m) => `<button class="pchip ${active(m) ? "" : "off"}" data-m="${esc(m)}"><span class="d" style="color:${FONTCOL[indexOfMember(m)] || "#fff"}">${esc(m[0])}</span>${esc(m)}</button>`).join("")}</div>
     </div>
     <div class="calgrid">${dow}${cells}</div>`;
 
@@ -651,16 +741,23 @@ function awayListHTML(h) {
     const isPast = r.to < today;
     if (isPast) { pastCount++; if (!state.showPastAway) return; }
     const tag = isPast ? `<span class="awaytag past">past</span>` : r.from <= today ? `<span class="awaytag">ongoing</span>` : "";
-    rows.push(`<div class="awayrow ${isPast ? "past" : ""}"><span>✈️ <b>${esc(m)}</b> · ${fmtD(r.from)} → ${fmtD(r.to)} ${tag}</span>
-      <button type="button" class="rm" data-m="${esc(m)}" data-i="${i}">✕</button></div>`);
+    const ongoing = !isPast && r.from <= today;
+    const minEnd = r.from > today ? r.from : today;
+    const ctl = isPast ? "" : `<div class="awayctl">
+        <input type="date" class="inp endinp" value="${r.to}" min="${minEnd}" data-m="${esc(m)}" data-i="${i}" aria-label="New end date">
+        <button type="button" class="btn secondary endsave" data-m="${esc(m)}" data-i="${i}">Set end</button>
+        ${ongoing ? "" : `<button type="button" class="rm" data-m="${esc(m)}" data-i="${i}">✕</button>`}</div>`;
+    rows.push(`<div class="awayrow ${isPast ? "past" : ""}"><span>✈️ <b>${esc(m)}</b> · ${fmtD(r.from)} → ${fmtD(r.to)} ${tag}</span>${ctl}</div>`);
   }));
   const list = rows.length ? rows.join("") : `<div class="hint" style="margin-bottom:10px">No upcoming away periods.</div>`;
   const toggle = pastCount ? `<button type="button" class="showpast" id="showPastAway">${state.showPastAway ? "Hide" : "Show"} ${pastCount} past period${pastCount === 1 ? "" : "s"}</button>` : "";
   return list + toggle;
 }
 async function saveAway(away) {
-  state.household = { ...state.household, away };
-  await sb.from("household").update({ away, updated_at: new Date().toISOString() }).eq("id", HID);
+  const prev = state.household;
+  state.household = { ...prev, away };
+  const { error } = await sb.from("household").update({ away, updated_at: new Date().toISOString() }).eq("id", HID);
+  if (error) { state.household = prev; alert("Couldn't save the away change. Try again."); }
   await loadStats(); render();
 }
 function wireAway() {
@@ -672,15 +769,27 @@ function wireAway() {
     const from = document.getElementById("awayFrom").value, to = document.getElementById("awayTo").value;
     if (!from || !to) { alert("Pick both a From and a To date."); return; }
     if (to < from) { alert("The To date can't be before the From date."); return; }
+    if (from < todayStr()) { alert("Away periods can only start today or later. Past dates can't be added after the fact."); return; }
     const away = JSON.parse(JSON.stringify(state.household.away || {}));
-    (away[who] = away[who] || []).push({ from, to });
+    (away[who] = away[who] || []).push({ from, to, added: todayStr() });
     away[who].sort((x, y) => x.from.localeCompare(y.from));
     saveAway(away);
   };
   document.querySelectorAll("#awayList .rm").forEach((b) => b.onclick = () => {
     const away = JSON.parse(JSON.stringify(state.household.away || {}));
-    (away[b.dataset.m] || []).splice(+b.dataset.i, 1);
+    const r = (away[b.dataset.m] || [])[+b.dataset.i];
+    if (!r || r.from <= todayStr()) return;   // only trips that haven't started can be removed
+    away[b.dataset.m].splice(+b.dataset.i, 1);
     if (!away[b.dataset.m].length) delete away[b.dataset.m];
+    saveAway(away);
+  });
+  document.querySelectorAll("#awayList .endsave").forEach((b) => b.onclick = () => {
+    const inp = b.parentElement.querySelector(".endinp"), today = todayStr();
+    const away = JSON.parse(JSON.stringify(state.household.away || {}));
+    const r = (away[b.dataset.m] || [])[+b.dataset.i];
+    if (!r || r.to < today) return;           // finished trips are locked
+    if (!inp.value || inp.value < today || inp.value < r.from) { alert("The end date can't be in the past or before the trip starts."); return; }
+    r.to = inp.value;
     saveAway(away);
   });
 }
@@ -690,14 +799,14 @@ function renderSettings() {
     <div class="section-title">House &amp; people</div>
     <div class="card">
       <div class="field"><label>House name</label><input type="text" name="name" value="${esc(h.name)}"></div>
-      <div class="field"><label>Person 1</label><input type="text" name="m0" value="${esc(m[0] || "")}"></div>
-      <div class="field"><label>Person 2</label><input type="text" name="m1" value="${esc(m[1] || "")}"></div>
-      <div class="field"><label>Person 3</label><input type="text" name="m2" value="${esc(m[2] || "")}"></div>
+      <div class="field"><label>Person 1</label><input type="text" name="m0" value="${esc(m[0] || "")}" readonly></div>
+      <div class="field"><label>Person 2</label><input type="text" name="m1" value="${esc(m[1] || "")}" readonly></div>
+      <div class="field"><label>Person 3</label><input type="text" name="m2" value="${esc(m[2] || "")}" readonly></div>
       <div class="field"><label>Shared PIN (blank = off)</label><input type="text" inputmode="numeric" name="pin" value="${esc(h.pin || "")}"></div>
     </div>
     <div class="section-title">Away from home</div>
     <div class="card">
-      <div class="hint" style="margin-bottom:10px">Enter the dates you're <b>not home</b> — the first and last day away, not your travel days (you're home on those). Any week you're away for <b>any part of it</b> is skipped for you — no chores, no penalty.</div>
+      <div class="hint" style="margin-bottom:10px">Enter the dates you're <b>not home</b> — the first and last day away, not your travel days (you're home on those). Any week you're away for <b>any part of it</b> is skipped for you — no chores, no penalty. Dates can only be added from today onward. Past trips are locked; an ongoing or upcoming trip's end date can be changed to today or later.</div>
       <div id="awayList">${awayListHTML(h)}</div>
       <div class="field"><label>Who</label>${awayWhoSelect(h)}</div>
       <div class="row2">

@@ -194,7 +194,7 @@ input[type=text],input[type=time],input[type=date],select.inp{
 .calmonth{font-weight:800;font-size:14.5px;min-width:120px;text-align:center}
 .people{display:flex;gap:6px;flex-wrap:wrap}
 .pchip{border:1.5px solid var(--line);background:#fff;border-radius:999px;padding:5px 11px 5px 8px;font-size:12.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;gap:6px;color:var(--muted)}
-.pchip .d{width:9px;height:9px;border-radius:50%}
+.pchip .d{width:17px;height:17px;border-radius:50%;background:#6b7280;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:800}
 .pchip.off{opacity:.4}
 .calgrid{display:grid;grid-template-columns:repeat(7,1fr);border:1px solid var(--line);border-radius:16px;overflow:hidden;background:#fff;box-shadow:var(--shadow)}
 .dow{padding:8px 4px;font-size:10.5px;font-weight:800;color:var(--muted);text-align:center;border-bottom:1px solid var(--line);background:#fafbfe}
@@ -208,9 +208,12 @@ input[type=text],input[type=time],input[type=date],select.inp{
 .cell.away-day{background:#eff6ff}
 .datenum{font-size:11px;font-weight:700;width:19px;height:19px;display:inline-flex;align-items:center;justify-content:center;border-radius:50%}
 .dots{display:flex;flex-wrap:wrap;gap:3px;margin-top:4px}
-.pdot{width:15px;height:15px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:800;color:#fff}
+.pdot{width:17px;height:17px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:800;color:#fff}
 .pdot.good{background:var(--good)}
-.pdot.warn{background:#f59e0b;color:#3a2a00}
+.pdot.warn{background:#f59e0b}
 .pdot.crit{background:#ef4444}
 .pdot.legacy{background:#fff;border:1.5px dashed var(--muted);color:var(--muted)}
-.away-tag{font-size:9px;color:#1e40af;font-weight:700;display:block;margin-top:3px}
+.away-tag{font-size:9px;color:#1e40af;font-weight:700;display:block;margin-top:3px}.awayrow{flex-wrap:wrap}
+.awayctl{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.endinp{width:auto;padding:4px 6px;font-size:13px}
+.endsave{padding:4px 10px;font-size:13px;width:auto}

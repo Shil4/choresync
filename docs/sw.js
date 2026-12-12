@@ -1,5 +1,5 @@
 // ChoreSync service worker: offline app shell + web push handling.
-const CACHE = "choresync-v12";
+const CACHE = "choresync-v14";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./app.js", "./config.js",
   "./manifest.webmanifest", "./icon-192.png", "./icon-512.png",
@@ -17,12 +17,17 @@ self.addEventListener("activate", (e) => {
   );
 });
 
-// Network-first for Supabase calls, cache-first for the app shell.
+// Same-origin files only; Supabase calls pass through untouched.
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (url.origin !== self.location.origin) return; // let Supabase calls pass through
+  // Network-first so a new deploy shows up on the next open; the cache is only
+  // the offline fallback. (Cache-first needed a version bump to ever update.)
   e.respondWith(
-    caches.match(e.request).then((hit) => hit || fetch(e.request))
+    fetch(e.request).then((res) => {
+      if (res.ok && e.request.method === "GET") { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); }
+      return res;
+    }).catch(() => caches.match(e.request))
   );
 });
 

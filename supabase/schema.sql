@@ -27,6 +27,11 @@ create table if not exists household (
 
 -- If the table already existed, make sure the pin column is present:
 alter table household add column if not exists pin text;
+-- Added later (kept here so a fresh project matches the live one):
+alter table household add column if not exists away jsonb not null default '{}';   -- {"Name":[{from,to,added}]}
+alter table household add column if not exists catchup_day int not null default 3;  -- 0=Sun ... 3=Wed
+alter table household add column if not exists nudge_day  int  not null default 1;
+alter table household add column if not exists nudge_time text not null default '18:00';
 
 -- Shared per-week state (what changes week to week and must sync live).
 create table if not exists week_state (
@@ -52,9 +57,11 @@ create table if not exists push_subscriptions (
 create table if not exists reminders_sent (
   household_id uuid not null,
   sent_date    date not null,
-  kind         text not null,   -- 'chore' | 'bins_out' | 'bins_in'
-  primary key (household_id, sent_date, kind)
+  kind         text not null,   -- 'chore' | 'bins_out' | 'bins_in' | 'nudge'
+  slot         text not null default '',   -- the scheduled time it was sent for
+  primary key (household_id, sent_date, kind, slot)
 );
+-- If the table already existed, see supabase/2026-09-10-fix-reminders-sent-slot.sql.
 
 -- 3) Row Level Security -----------------------------------------------------
 -- Private household app with no login. We allow the anon key to read/write.
